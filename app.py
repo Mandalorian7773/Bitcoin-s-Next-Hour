@@ -33,6 +33,7 @@ DISPLAY_BARS = 50      # bars shown in the chart
 VOL_WINDOW = 20
 N_SIMS = 10_000
 NU = 5.0
+VOL_MULTIPLIER = 1.10
 CONFIDENCE = 0.95
 LOG_FILE = Path("predictions_log.jsonl")
 BACKTEST_FILE = Path("backtest_results.jsonl")
@@ -62,6 +63,25 @@ def append_prediction_log(record: dict):
         f.write(json.dumps(record) + "\n")
 
 
+def rewrite_prediction_log(log: list[dict]):
+    tmp_path = LOG_FILE.with_suffix(LOG_FILE.suffix + ".tmp")
+    with open(tmp_path, "w") as f:
+        for rec in log:
+            f.write(json.dumps(rec) + "\n")
+    tmp_path.replace(LOG_FILE)
+
+
+def to_utc_iso(ts) -> str | None:
+    if ts is None:
+        return None
+    timestamp = pd.Timestamp(ts)
+    if timestamp.tzinfo is None:
+        timestamp = timestamp.tz_localize("UTC")
+    else:
+        timestamp = timestamp.tz_convert("UTC")
+    return timestamp.isoformat()
+
+
 def load_backtest_metrics() -> dict | None:
     if not BACKTEST_FILE.exists():
         return None
@@ -85,22 +105,20 @@ def fill_actuals(log: list[dict], df: pd.DataFrame) -> list[dict]:
     look up the real close price from the dataframe.
     """
     close_by_time = {
-        str(row["open_time"]): row["close"]
+        to_utc_iso(row["open_time"]): row["close"]
         for _, row in df.iterrows()
     }
     updated = False
     for rec in log:
         if rec.get("actual") is None:
             # The prediction was for next_bar_time; look that up
-            actual = close_by_time.get(rec.get("next_bar_time"))
+            actual = close_by_time.get(to_utc_iso(rec.get("next_bar_time")))
             if actual is not None:
                 rec["actual"] = float(actual)
                 updated = True
     if updated:
-        # Rewrite the whole log with actuals filled in
-        with open(LOG_FILE, "w") as f:
-            for rec in log:
-                f.write(json.dumps(rec) + "\n")
+        # Rewrite through a temp file so new predictions remain append-only.
+        rewrite_prediction_log(log)
     return log
 
 
@@ -160,6 +178,7 @@ pred = predict_range_gbm(
     n_sims=N_SIMS,
     vol_window=VOL_WINDOW,
     nu=NU,
+    vol_multiplier=VOL_MULTIPLIER,
 )
 
 if pred is None:
@@ -168,17 +187,19 @@ if pred is None:
 
 lower, upper = pred["lower"], pred["upper"]
 next_bar_time = current_bar_time + pd.Timedelta(hours=1)
+current_bar_time_key = to_utc_iso(current_bar_time)
+next_bar_time_key = to_utc_iso(next_bar_time)
 
 # --- Part C: log this prediction ---
 log = load_prediction_log()
 log = fill_actuals(log, df)  # fill in actuals for past predictions
 
 # Only log if this bar hasn't been logged yet
-already_logged = any(r.get("bar_time") == str(current_bar_time) for r in log)
+already_logged = any(to_utc_iso(r.get("bar_time")) == current_bar_time_key for r in log)
 if not already_logged:
     new_record = {
-        "bar_time": str(current_bar_time),
-        "next_bar_time": str(next_bar_time),
+        "bar_time": current_bar_time_key,
+        "next_bar_time": next_bar_time_key,
         "current_price": float(current_price),
         "lower": float(lower),
         "upper": float(upper),

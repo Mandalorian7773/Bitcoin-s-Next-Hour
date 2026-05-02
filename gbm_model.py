@@ -94,7 +94,7 @@ def predict_range_gbm(
     vol_window: int = 20,
     min_vol_window: int = 5,
     nu: float = 5.0,          # Student-t degrees of freedom (fat tails)
-    vol_multiplier: float = 1.0,
+    vol_multiplier: float = 1.10,
 ) -> dict:
     """
     Predict the 95% price range for the NEXT bar using GBM with Student-t innovations.
@@ -132,7 +132,7 @@ def predict_range_gbm(
 
     # --- Monte Carlo simulation with Student-t innovations ---
     # Student-t with nu df: scale by sqrt((nu-2)/nu) so variance matches sigma^2
-    # scipy t has unit variance when nu>2; we scale to sigma
+    # scipy's standard t variance is nu/(nu-2) when nu>2
     scale = sigma * np.sqrt((nu - 2) / nu) if nu > 2 else sigma
 
     # Sample 1-step log returns
