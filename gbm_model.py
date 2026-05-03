@@ -3,8 +3,10 @@ GBM (Geometric Brownian Motion) model for BTC/USDT 1-hour price range prediction
 
 Key concepts implemented:
 1. No-peeking: predictions only use data up to bar N-1
-2. Volatility clustering: uses recent (short window) volatility as primary input
+2. Volatility clustering: EWMA vol with two-window max (long + short)
 3. Fat tails: Student-t distribution for return sampling
+4. Zero drift: hourly drift is negligible, set mu = 0
+5. Shortest-interval search: tightest 95% band instead of symmetric percentile
 """
 
 import numpy as np
@@ -87,14 +89,21 @@ def compute_log_returns(prices: np.ndarray) -> np.ndarray:
     return np.log(prices[1:] / prices[:-1])
 
 
+def ewma_sigma(arr: np.ndarray) -> float:
+    """Exponentially weighted standard deviation (weights decay from exp(-1) to 1)."""
+    w = np.exp(np.linspace(-1, 0, len(arr)))
+    w /= w.sum()
+    m = float(np.sum(w * arr))
+    return float(np.sqrt(np.sum(w * (arr - m) ** 2)))
+
+
 def predict_range_gbm(
     prices: np.ndarray,
     confidence: float = 0.95,
     n_sims: int = 10_000,
     vol_window: int = 20,
     min_vol_window: int = 5,
-    nu: float = 5.0,          # Student-t degrees of freedom (fat tails)
-    vol_multiplier: float = 1.10,
+    vol_multiplier: float = 1.23,
 ) -> dict:
     """
     Predict the 95% price range for the NEXT bar using GBM with Student-t innovations.
@@ -106,7 +115,6 @@ def predict_range_gbm(
     n_sims      : number of Monte Carlo paths
     vol_window  : lookback for volatility estimation (recent bars)
     min_vol_window : minimum bars needed; returns None if not enough data
-    nu          : Student-t degrees of freedom (lower = fatter tails)
     vol_multiplier : scale volatility up/down (useful for tuning)
 
     Returns
@@ -118,15 +126,24 @@ def predict_range_gbm(
 
     log_rets = compute_log_returns(np.asarray(prices, dtype=float))
 
-    # Use recent window for volatility (captures clustering)
-    recent = log_rets[-vol_window:] if len(log_rets) >= vol_window else log_rets
-
-    mu = float(np.mean(recent))       # drift (typically tiny for 1h)
-    sigma = float(np.std(recent, ddof=1)) * vol_multiplier
+    # --- Change 1+2: EWMA volatility with two-window max ---
+    recent_long = log_rets[-vol_window:] if len(log_rets) >= vol_window else log_rets
+    recent_short = log_rets[-10:] if len(log_rets) >= 10 else log_rets
+    sigma = max(ewma_sigma(recent_long), ewma_sigma(recent_short)) * vol_multiplier
 
     # Protect against zero volatility
     if sigma < 1e-8:
         sigma = 1e-8
+
+    # --- Change 3: Zero drift ---
+    mu = 0.0
+
+    # --- Fit nu (Student-t df) from recent residuals ---
+    try:
+        nu_fitted, _, _ = stats.t.fit(recent_long, floc=0, fscale=1)
+        nu = float(np.clip(nu_fitted, 3.0, 15.0))
+    except Exception:
+        nu = 5.0  # fallback
 
     current_price = float(prices[-1])
 
@@ -141,9 +158,14 @@ def predict_range_gbm(
     # Next prices
     next_prices = current_price * np.exp(t_samples)
 
-    alpha = 1 - confidence
-    lower = float(np.percentile(next_prices, 100 * alpha / 2))
-    upper = float(np.percentile(next_prices, 100 * (1 - alpha / 2)))
+    # --- Change 4: Shortest-interval search ---
+    sorted_prices = np.sort(next_prices)
+    n = len(sorted_prices)
+    window = int(np.floor(confidence * n))
+    widths = sorted_prices[window:] - sorted_prices[:n - window]
+    best = int(np.argmin(widths))
+    lower = float(sorted_prices[best])
+    upper = float(sorted_prices[best + window])
 
     return {
         "lower": lower,

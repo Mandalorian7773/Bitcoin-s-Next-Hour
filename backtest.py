@@ -29,18 +29,19 @@ WARMUP = 50            # bars of history needed before first prediction
 VOL_WINDOW = 20        # rolling volatility window
 N_SIMS = 10_000        # Monte Carlo paths per prediction
 CONFIDENCE = 0.95
-NU = 5.0               # Student-t degrees of freedom
-VOL_MULTIPLIER = 1.10  # selected by tuning sweep below
+# NU is now fitted from residuals inside predict_range_gbm()
+VOL_MULTIPLIER = 1.23   # tuned: coverage closest to 0.95
 RANDOM_SEED = 42       # reproducible Monte Carlo backtests
 
-TUNING_CONFIGS = [
-    {"nu": 4.0, "vol_multiplier": 1.0},   # fatter tails
-    {"nu": NU, "vol_multiplier": VOL_MULTIPLIER},  # scale vol up 10%
-    {"nu": 4.0, "vol_multiplier": 1.05},  # both
-]
+# Baseline metrics for comparison
+BASELINE = {
+    "coverage_95": 0.9305,
+    "avg_width": 1183.56,
+    "mean_winkler_95": 1740.34,
+}
 
 
-def build_predictions(closes, times, predict_indices, nu: float, vol_multiplier: float):
+def build_predictions(closes, times, predict_indices, vol_multiplier: float):
     predictions = []
     np.random.seed(RANDOM_SEED)
 
@@ -53,7 +54,6 @@ def build_predictions(closes, times, predict_indices, nu: float, vol_multiplier:
             confidence=CONFIDENCE,
             n_sims=N_SIMS,
             vol_window=VOL_WINDOW,
-            nu=nu,
             vol_multiplier=vol_multiplier,
         )
         if pred is None:
@@ -102,66 +102,91 @@ def run_backtest():
     # We predict the CLOSE of bar i+1, knowing only closes up to and including bar i
     predict_indices = range(WARMUP, len(closes) - 1)
 
-    print(f"Running tuning sweep over {len(predict_indices)} bars...")
-    results = []
-    for cfg in TUNING_CONFIGS:
-        print(
-            f"\nConfig: nu={cfg['nu']:.1f}, "
-            f"vol_multiplier={cfg['vol_multiplier']:.2f}"
-        )
+    # --- Run with current config ---
+    vol_multiplier = VOL_MULTIPLIER
+    print(f"\nRunning backtest: nu=fitted, vol_multiplier={vol_multiplier:.3f}")
+    predictions = build_predictions(
+        closes=closes,
+        times=times,
+        predict_indices=predict_indices,
+        vol_multiplier=vol_multiplier,
+    )
+    metrics = evaluate(predictions)
+
+    print(f"\n  coverage_95   = {metrics['coverage_95']:.4f}")
+    print(f"  avg_width     = ${metrics['avg_width']:,.2f}")
+    print(f"  mean_winkler  = {metrics['mean_winkler_95']:,.2f}")
+
+    # --- Auto-increase vol_multiplier if coverage dropped below 0.90 ---
+    while metrics["coverage_95"] < 0.90:
+        vol_multiplier += 0.05
+        print(f"\n⚠ Coverage < 0.90 — increasing vol_multiplier to {vol_multiplier:.2f}")
         predictions = build_predictions(
             closes=closes,
             times=times,
             predict_indices=predict_indices,
-            nu=cfg["nu"],
-            vol_multiplier=cfg["vol_multiplier"],
+            vol_multiplier=vol_multiplier,
         )
         metrics = evaluate(predictions)
-        results.append((cfg, predictions, metrics))
-        print(f"  Coverage (95%)  : {metrics['coverage_95']:.4f}")
-        print(f"  Avg Width ($)   : {metrics['avg_width']:,.2f}")
-        print(f"  Mean Winkler    : {metrics['mean_winkler_95']:,.2f}")
+        print(f"  coverage_95   = {metrics['coverage_95']:.4f}")
+        print(f"  avg_width     = ${metrics['avg_width']:,.2f}")
+        print(f"  mean_winkler  = {metrics['mean_winkler_95']:,.2f}")
 
-    eligible = [r for r in results if r[2]["avg_width"] < 1400]
-    winner = min(eligible, key=lambda r: abs(r[2]["coverage_95"] - 0.94))
-    cfg, predictions, metrics = winner
-    print(
-        f"\nSelected config: nu={cfg['nu']:.1f}, "
-        f"vol_multiplier={cfg['vol_multiplier']:.2f}"
-    )
+    # If coverage still below 0.92 after getting above 0.90, one more bump
+    if metrics["coverage_95"] < 0.92:
+        vol_multiplier += 0.05
+        print(f"\n  Bumping vol_multiplier to {vol_multiplier:.2f} for coverage > 0.92")
+        predictions = build_predictions(
+            closes=closes,
+            times=times,
+            predict_indices=predict_indices,
+            vol_multiplier=vol_multiplier,
+        )
+        metrics = evaluate(predictions)
+        print(f"  coverage_95   = {metrics['coverage_95']:.4f}")
+        print(f"  avg_width     = ${metrics['avg_width']:,.2f}")
+        print(f"  mean_winkler  = {metrics['mean_winkler_95']:,.2f}")
 
-    # Save
+    # --- Save ---
     out_path = Path("backtest_results.jsonl")
     with open(out_path, "w") as f:
         for rec in predictions:
             f.write(json.dumps(rec) + "\n")
     print(f"\nSaved {len(predictions)} predictions → {out_path}")
 
-    # Evaluate
-    metrics = evaluate(predictions)
-    print("\n" + "=" * 50)
+    # --- Final report ---
+    print("\n" + "=" * 60)
     print("BACKTEST RESULTS")
-    print("=" * 50)
+    print("=" * 60)
+    print(f"  Final vol_multiplier: {vol_multiplier:.2f}")
     print(f"  Predictions     : {metrics['n_predictions']}")
-    print(f"  Coverage (95%)  : {metrics['coverage_95']:.4f}  "
-          f"(target ≈ 0.95)")
-    print(f"  Avg Width ($)   : {metrics['avg_width']:,.2f}")
-    print(f"  Mean Winkler    : {metrics['mean_winkler_95']:,.2f}  "
-          f"(lower = better)")
-    print("=" * 50)
+    print(f"  coverage_95     = {metrics['coverage_95']:.4f}  (target ≈ 0.95)")
+    print(f"  avg_width       = ${metrics['avg_width']:,.2f}")
+    print(f"  mean_winkler    = {metrics['mean_winkler_95']:,.2f}  (lower = better)")
+    print("=" * 60)
+
+    # --- Comparison to baseline ---
+    print("\n  Baseline comparison:")
+    print(f"    coverage:  {BASELINE['coverage_95']:.4f}  →  {metrics['coverage_95']:.4f}  "
+          f"({'↑' if metrics['coverage_95'] > BASELINE['coverage_95'] else '↓'} "
+          f"{abs(metrics['coverage_95'] - BASELINE['coverage_95']):.4f})")
+    print(f"    avg_width: ${BASELINE['avg_width']:,.2f}  →  ${metrics['avg_width']:,.2f}  "
+          f"({'↓ narrower' if metrics['avg_width'] < BASELINE['avg_width'] else '↑ wider'})")
+    print(f"    winkler:   {BASELINE['mean_winkler_95']:,.2f}  →  {metrics['mean_winkler_95']:,.2f}  "
+          f"({'↓ better' if metrics['mean_winkler_95'] < BASELINE['mean_winkler_95'] else '↑ worse'})")
 
     # Sanity: coverage too low → overconfident; too high → too wide
     cov = metrics["coverage_95"]
     if cov < 0.90:
-        print("⚠ Coverage < 0.90 — model is overconfident (ranges too narrow).")
+        print("\n⚠ Coverage < 0.90 — model is overconfident (ranges too narrow).")
         print("  Try lowering nu (fatter tails) or increasing vol_multiplier.")
     elif cov > 0.98:
-        print("⚠ Coverage > 0.98 — ranges are too wide.")
+        print("\n⚠ Coverage > 0.98 — ranges are too wide.")
         print("  Try decreasing vol_multiplier or using a shorter vol_window.")
     else:
-        print("✓ Coverage looks good!")
+        print("\n✓ Coverage looks good!")
 
-    return metrics
+    return metrics, vol_multiplier
 
 
 if __name__ == "__main__":

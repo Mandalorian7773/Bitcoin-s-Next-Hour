@@ -32,8 +32,8 @@ HISTORY_BARS = 500     # bars fed to the model
 DISPLAY_BARS = 50      # bars shown in the chart
 VOL_WINDOW = 20
 N_SIMS = 10_000
-NU = 5.0
-VOL_MULTIPLIER = 1.10
+# NU is now fitted from residuals inside predict_range_gbm()
+VOL_MULTIPLIER = 1.23
 CONFIDENCE = 0.95
 LOG_FILE = Path("predictions_log.jsonl")
 BACKTEST_FILE = Path("backtest_results.jsonl")
@@ -133,7 +133,7 @@ st.set_page_config(
 )
 
 st.title("₿ BTC/USDT Next-Hour Range Predictor")
-st.caption("GBM + Student-t volatility model · 95% confidence interval · Updates on each visit")
+st.caption("GBM + Student-t · EWMA vol · Two-window max · Shortest-interval 95% CI · Updates on each visit")
 
 # --- Load backtest metrics at top ---
 bt_metrics = load_backtest_metrics()
@@ -177,7 +177,6 @@ pred = predict_range_gbm(
     confidence=CONFIDENCE,
     n_sims=N_SIMS,
     vol_window=VOL_WINDOW,
-    nu=NU,
     vol_multiplier=VOL_MULTIPLIER,
 )
 
@@ -367,6 +366,7 @@ else:
 # Footer
 st.divider()
 st.caption(
-    "Model: GBM · Student-t (ν=5) innovations · 20-bar rolling volatility · "
+    "Model: GBM · Student-t (ν fitted 3–15) · EWMA vol · Two-window max (20/10) · Zero drift · "
+    "Shortest-interval search · "
     f"10,000 Monte Carlo paths · Last updated: {datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M UTC')}"
 )
